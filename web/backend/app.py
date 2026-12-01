@@ -10,13 +10,13 @@ import sys
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import unquote
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from auth import check_csrf, hash_password, login as do_login, logout as do_logout, require_auth
 from db import DB_PATH, connect, init_db, transaction
@@ -30,7 +30,6 @@ SHEET_COLUMNS = ["Date", "Source", "Merchant", "Amount", "Category",
                  "Payment Method", "Email Link"]
 
 app = FastAPI(title="MyMoney API", docs_url=None, redoc_url=None)
-
 
 class LoginBody(BaseModel):
     password: str = Field(min_length=1, max_length=256)
@@ -94,6 +93,72 @@ class SheetSyncBody(BaseModel):
 class GmailSyncBody(BaseModel):
     preview_token: str = Field(min_length=64, max_length=64)
     apply_ids: list[str] = Field(default_factory=list, max_length=500)
+
+
+class CategoryBody(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
+    icon: str = Field(default="Shapes", min_length=1, max_length=40)
+    color: str = Field(default="#8a8f83", pattern=r"^#[0-9A-Fa-f]{6}$")
+    include_expense: bool = True
+    include_income: bool = False
+    active: bool = True
+    sort_order: int = Field(default=0, ge=0, le=100000)
+
+    @field_validator("name", "icon")
+    @classmethod
+    def clean_category_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Category name and icon cannot be blank")
+        return value
+
+    @model_validator(mode="after")
+    def require_category_kind(self):
+        if not self.include_expense and not self.include_income:
+            raise ValueError("A category must be included in income, expense, or both")
+        return self
+
+
+class CategoryCreateBody(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
+    icon: str = Field(default="Shapes", min_length=1, max_length=40)
+    color: str = Field(default="#8a8f83", pattern=r"^#[0-9A-Fa-f]{6}$")
+    include_expense: bool = True
+    include_income: bool = False
+
+    @field_validator("name", "icon")
+    @classmethod
+    def clean_category_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Category name and icon cannot be blank")
+        return value
+
+    @model_validator(mode="after")
+    def require_category_kind(self):
+        if not self.include_expense and not self.include_income:
+            raise ValueError("A category must be included in income, expense, or both")
+        return self
+
+
+def _validate_category(db, name: str, kind: str, allow_inactive: bool = False):
+    row = db.execute("SELECT * FROM categories WHERE name=? COLLATE NOCASE", (name.strip(),)).fetchone()
+    if row is None:
+        if allow_inactive:
+            return
+        raise HTTPException(422, "Choose a category from the active catalog")
+    enabled = row["include_expense"] if kind == "expense" else row["include_income"]
+    if not row["active"] and not allow_inactive:
+        raise HTTPException(422, "Inactive category cannot be selected for a new transaction")
+    if not enabled and not allow_inactive:
+        raise HTTPException(422, f"Category is not enabled for {kind}")
+
+
+def _serialize_category(row):
+    item = dict(row)
+    for key in ("include_expense", "include_income", "active"):
+        item[key] = bool(item[key])
+    return item
 
 
 class TxBody(BaseModel):
@@ -635,6 +700,12 @@ def apply_gmail_sync(body: GmailSyncBody, _=Depends(_require_auth)):
                  item["payment_method"],item["source"],item["email_message_id"],item["email_link"]))
             added += cur.rowcount
             skipped += 1-cur.rowcount
+            if cur.rowcount:
+                db.execute("""INSERT OR IGNORE INTO categories
+                    (name,icon,color,include_expense,include_income,sort_order,active)
+                    VALUES(?, 'Shapes', '#8a8f83', ?, ?,
+                        COALESCE((SELECT MAX(sort_order)+1 FROM categories),0), 1)""",
+                    (item["category"], int(item["kind"] == "expense"), int(item["kind"] == "income")))
         if stale == 0:
             db.execute("DELETE FROM settings WHERE key=?", (preview_key,))
     return {"added":added,"skipped_existing":skipped,"stale_preview":stale,"stale_ids":stale_ids,"conflicts_applied":0,"deleted":0}
@@ -670,6 +741,12 @@ def apply_sheets_sync(body: SheetSyncBody, _=Depends(_require_auth)):
                  item["email_link"]))
             added += cur.rowcount
             skipped += 1 - cur.rowcount
+            if cur.rowcount:
+                db.execute("""INSERT OR IGNORE INTO categories
+                    (name,icon,color,include_expense,include_income,sort_order,active)
+                    VALUES(?, 'Shapes', '#8a8f83', ?, ?,
+                        COALESCE((SELECT MAX(sort_order)+1 FROM categories),0), 1)""",
+                    (item["category"], int(item["kind"] == "expense"), int(item["kind"] == "income")))
         if stale == 0:
             db.execute("DELETE FROM settings WHERE key=?", (preview_key,))
     return {"added": added, "skipped_existing": skipped,
@@ -679,9 +756,78 @@ def apply_sheets_sync(body: SheetSyncBody, _=Depends(_require_auth)):
 
 @app.get("/api/categories")
 def categories(_=Depends(_require_auth)):
-    with connect() as db:
-        rows = db.execute("SELECT DISTINCT category FROM transactions ORDER BY category").fetchall()
-    return [r["category"] for r in rows]
+    with transaction() as db:
+        existing = db.execute("SELECT DISTINCT category FROM transactions WHERE trim(category)<>''").fetchall()
+        next_order = db.execute("SELECT COALESCE(MAX(sort_order),-1)+1 n FROM categories").fetchone()["n"]
+        for row in existing:
+            name = row["category"].strip()
+            if name:
+                db.execute("""INSERT OR IGNORE INTO categories
+                    (name,icon,color,include_expense,include_income,sort_order,active)
+                    VALUES(?, 'Shapes', '#8a8f83', 1, 1, ?, 1)""", (name, next_order))
+                next_order += 1
+        rows = db.execute("SELECT * FROM categories ORDER BY sort_order, name COLLATE NOCASE").fetchall()
+    return [_serialize_category(row) for row in rows]
+
+
+@app.post("/api/categories", status_code=201)
+def create_category(body: CategoryCreateBody, _=Depends(_require_auth)):
+    with transaction() as db:
+        next_order = db.execute("SELECT COALESCE(MAX(sort_order),-1)+1 n FROM categories").fetchone()["n"]
+        try:
+            cur = db.execute("""INSERT INTO categories
+                (name,icon,color,include_expense,include_income,sort_order,active)
+                VALUES(?,?,?,?,?,?,1)""",
+                (body.name, body.icon, body.color.lower(), int(body.include_expense),
+                 int(body.include_income), next_order))
+        except Exception as exc:
+            if "UNIQUE" in str(exc).upper():
+                raise HTTPException(409, "A category with this name already exists")
+            raise
+        row = db.execute("SELECT * FROM categories WHERE id=?", (cur.lastrowid,)).fetchone()
+    return _serialize_category(row)
+@app.put("/api/categories/{category_id}")
+def update_category(category_id: int, body: CategoryBody, _=Depends(_require_auth)):
+    with transaction() as db:
+        existing = db.execute("SELECT * FROM categories WHERE id=?", (category_id,)).fetchone()
+        if not existing:
+            raise HTTPException(404, "Category not found")
+        if existing["active"] and not body.active:
+            for kind in ("expense", "income"):
+                if existing[f"include_{kind}"]:
+                    remaining = db.execute(
+                        f"SELECT COUNT(*) n FROM categories WHERE active=1 AND include_{kind}=1 AND id<>?",
+                        (category_id,),
+                    ).fetchone()["n"]
+                    if remaining == 0:
+                        raise HTTPException(409, f"At least one active {kind} category must remain")
+        try:
+            db.execute("""UPDATE categories SET name=?,icon=?,color=?,include_expense=?,
+                include_income=?,active=?,sort_order=? WHERE id=?""",
+                (body.name, body.icon, body.color.lower(), int(body.include_expense),
+                 int(body.include_income), int(body.active), body.sort_order, category_id))
+        except Exception as exc:
+            if "UNIQUE" in str(exc).upper():
+                raise HTTPException(409, "A category with this name already exists")
+            raise
+        row = db.execute("SELECT * FROM categories WHERE id=?", (category_id,)).fetchone()
+    return _serialize_category(row)
+
+
+@app.put("/api/categories/reorder")
+def reorder_categories_endpoint(
+    order: Annotated[list[int], Body()], _=Depends(_require_auth)
+):
+    if len(order) > 1000 or len(order) != len(set(order)):
+        raise HTTPException(422, "Category order must contain unique IDs")
+    with transaction() as db:
+        existing = {row["id"] for row in db.execute("SELECT id FROM categories")}
+        if set(order) != existing:
+            raise HTTPException(422, "Category order must include every category exactly once")
+        for position, category_id in enumerate(order):
+            db.execute("UPDATE categories SET sort_order=? WHERE id=?", (position, category_id))
+        rows = db.execute("SELECT * FROM categories ORDER BY sort_order, name COLLATE NOCASE").fetchall()
+    return [_serialize_category(row) for row in rows]
 
 
 @app.get("/api/transactions")
@@ -726,6 +872,7 @@ def get_transaction(tx_id: int, _=Depends(_require_auth)):
 
 
 def _insert_body(db, body: TxBody):
+    _validate_category(db, body.category, body.kind)
     cur = db.execute("""INSERT INTO transactions
         (date,kind,amount,description,category,payment_method,source,notes)
         VALUES(?,?,?,?,?,?, 'manual', ?)""",
@@ -749,11 +896,13 @@ def update_transaction(tx_id: int, body: TxBody, _=Depends(_require_auth)):
         if not row:
             raise HTTPException(404, "Transaction not found")
         if dict(row)["source"] != "manual":
+            _validate_category(db, body.category, dict(row)["kind"], allow_inactive=True)
             db.execute("""UPDATE transactions SET category=?,notes=?,
                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
                 WHERE id=?""",
                 (body.category, body.notes, tx_id))
         else:
+            _validate_category(db, body.category, body.kind, allow_inactive=True)
             db.execute("""UPDATE transactions SET date=?,kind=?,amount=?,description=?,
                 category=?,payment_method=?,notes=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
                 WHERE id=?""",
@@ -829,3 +978,11 @@ def frontend(path: str):
     if index.is_file():
         return FileResponse(index)
     return JSONResponse({"detail": "Frontend not built yet"}, status_code=503)
+
+
+reorder_route = next(route for route in app.router.routes if getattr(route, "path", None) == "/api/categories/reorder")
+app.router.routes.remove(reorder_route)
+app.router.routes.insert(0, reorder_route)
+category_route = next(route for route in app.router.routes if getattr(route, "path", None) == "/api/categories/{category_id}")
+app.router.routes.remove(category_route)
+app.router.routes.insert(1, category_route)
