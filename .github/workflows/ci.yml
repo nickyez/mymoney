@@ -41,6 +41,7 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
       - run: python -m pip install -r requirements.txt
+      - run: python -m pip install 'starlette[full]'
       - run: python -m unittest discover -s web/backend/tests -p 'test_*.py' -v
 
   frontend:
