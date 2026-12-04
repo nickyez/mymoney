@@ -336,6 +336,18 @@ def main():
             app.CONFIG_FILE = original_config_file
             app.subprocess.run = original_subprocess_run
             print('Settings save JSON regression check passed')
+            app.CONFIG_FILE = save_cfg
+            app.subprocess.run = lambda *args, **kwargs: None
+            persisted = client.put('/api/settings', json={
+                'gmail_user':'new@example.com', 'senders':['notice@example.com'],
+                'spreadsheet_id':'fixture-spreadsheet-id-1234567890', 'gmail_app_password':None,
+                'timezone':'Asia/Jakarta', 'date_format':'DD MMM YYYY',
+                'confirm_destructive':True, 'period_start_day':28
+            })
+            assert persisted.status_code == 200, persisted.text
+            reread = json.loads(save_cfg.read_text())
+            assert reread['period_start_day'] == 28
+            print('Period start day persistence check passed')
         finally:
             app._get_setting = original_settings
             app.CONFIG_FILE = original_config_file
