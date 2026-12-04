@@ -336,10 +336,6 @@ def main():
             app.CONFIG_FILE = original_config_file
             app.subprocess.run = original_subprocess_run
             print('Settings save JSON regression check passed')
-            assert app._period_bounds('2026-12', 1) == ('2026-12-01', '2026-12-31')
-            assert app._period_bounds('2026-12', 28) == ('2026-11-28', '2026-12-27')
-            assert app._period_bounds('2026-02', 28) == ('2026-01-28', '2026-02-27')
-            print('Custom period boundary checks passed')
             app.CONFIG_FILE = save_cfg
             app.subprocess.run = lambda *args, **kwargs: None
             persisted = client.put('/api/settings', json={

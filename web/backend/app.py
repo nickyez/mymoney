@@ -44,6 +44,7 @@ class SettingsBody(BaseModel):
     senders: list[str] = Field(min_length=1, max_length=30)
     spreadsheet_id: str = Field(default="", max_length=200)
     gmail_app_password: str | None = Field(default=None, max_length=256)
+    period_start_day: int = Field(default=1, ge=1, le=28)
 
     @field_validator("gmail_user")
     @classmethod
@@ -266,6 +267,7 @@ def read_settings(_=Depends(_require_auth)):
         "spreadsheet_configured": bool(cfg.get("spreadsheet_id")),
         "gmail_app_password_configured": bool(cfg.get("gmail_app_password")),
         "gmail_app_password_masked": "configured" if cfg.get("gmail_app_password") else "",
+        "period_start_day": int(cfg.get("period_start_day", 1)),
         "sheets_auth": "service_account",
         "sheets_key_configured": (ROOT / "service_account.json").is_file(),
         "service_account_email": _service_account_email(),
@@ -280,6 +282,7 @@ def update_settings(body: SettingsBody, _=Depends(_require_auth)):
     cfg["gmail_user"] = body.gmail_user
     cfg["senders"] = body.senders
     cfg["spreadsheet_id"] = body.spreadsheet_id
+    cfg["period_start_day"] = body.period_start_day
     if body.gmail_app_password:
         cfg["gmail_app_password"] = body.gmail_app_password.replace(" ", "")
     tmp = CONFIG_FILE.with_suffix(".json.tmp")
