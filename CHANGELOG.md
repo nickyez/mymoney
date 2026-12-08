@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- Backend smoke tests now assert period start day persistence through settings save and reload, and restore temporary config overrides reliably.
+
 ## [1.3.0] - 2026-11-21
 
 ### Added

@@ -323,31 +323,27 @@ def main():
             save_cfg.write_text('{"gmail_user":"old@example.com","senders":["old-sender@example.com"],"spreadsheet_id":"fixture-spreadsheet-id-1234567890","gmail_app_password":"old-password","unrelated":"preserve"}')
             app.CONFIG_FILE = save_cfg
             app.subprocess.run = lambda *args, **kwargs: None
-            saved_response = client.put('/api/settings', json={
-                'gmail_user':'new@example.com', 'senders':['notice@example.com'],
-                'spreadsheet_id':'fixture-spreadsheet-id-1234567890', 'gmail_app_password':None
-            })
-            assert saved_response.status_code == 200, saved_response.text
-            saved_config = json.loads(save_cfg.read_text())
-            assert saved_config['gmail_user'] == 'new@example.com'
-            assert saved_config['unrelated'] == 'preserve'
-            assert not save_cfg.read_bytes().endswith(b'\\\\n')
-            assert save_cfg.stat().st_mode & 0o777 == 0o600
-            app.CONFIG_FILE = original_config_file
-            app.subprocess.run = original_subprocess_run
-            print('Settings save JSON regression check passed')
-            app.CONFIG_FILE = save_cfg
-            app.subprocess.run = lambda *args, **kwargs: None
-            persisted = client.put('/api/settings', json={
-                'gmail_user':'new@example.com', 'senders':['notice@example.com'],
-                'spreadsheet_id':'fixture-spreadsheet-id-1234567890', 'gmail_app_password':None,
-                'timezone':'Asia/Jakarta', 'date_format':'DD MMM YYYY',
-                'confirm_destructive':True, 'period_start_day':28
-            })
-            assert persisted.status_code == 200, persisted.text
-            reread = json.loads(save_cfg.read_text())
-            assert reread['period_start_day'] == 28
-            print('Period start day persistence check passed')
+            try:
+                saved_response = client.put('/api/settings', json={
+                    'gmail_user':'new@example.com', 'senders':['notice@example.com'],
+                    'spreadsheet_id':'fixture-spreadsheet-id-1234567890', 'gmail_app_password':None,
+                    'period_start_day':28
+                })
+                assert saved_response.status_code == 200, saved_response.text
+                saved_config = json.loads(save_cfg.read_text())
+                assert saved_config['gmail_user'] == 'new@example.com'
+                assert saved_config['unrelated'] == 'preserve'
+                assert saved_config['period_start_day'] == 28
+                assert not save_cfg.read_bytes().endswith(b'\\\\n')
+                assert save_cfg.stat().st_mode & 0o777 == 0o600
+                reread_settings = client.get('/api/settings')
+                assert reread_settings.status_code == 200, reread_settings.text
+                assert reread_settings.json()['period_start_day'] == 28
+                print('Settings save and period start persistence checks passed')
+            finally:
+                app.CONFIG_FILE = original_config_file
+                app.subprocess.run = original_subprocess_run
+
         finally:
             app._get_setting = original_settings
             app.CONFIG_FILE = original_config_file

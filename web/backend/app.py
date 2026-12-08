@@ -45,7 +45,22 @@ class SettingsBody(BaseModel):
     spreadsheet_id: str = Field(default="", max_length=200)
     gmail_app_password: str | None = Field(default=None, max_length=256)
     period_start_day: int = Field(default=1, ge=1, le=28)
+    timezone: str = Field(default="Asia/Jakarta", min_length=1, max_length=64)
+    date_format: Literal["DD MMM YYYY", "DD/MM/YYYY", "YYYY-MM-DD"] = "DD MMM YYYY"
+    default_kind: Literal["expense", "income"] = "expense"
+    confirm_destructive: bool = True
+    period_start_day: int = Field(default=1, ge=1, le=28)
 
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str) -> str:
+        from zoneinfo import ZoneInfo
+
+        try:
+            ZoneInfo(value.strip())
+        except (KeyError, ValueError) as exc:
+            raise ValueError("Enter a valid IANA timezone") from exc
+        return value.strip()
     @field_validator("gmail_user")
     @classmethod
     def validate_gmail_user(cls, value: str) -> str:
@@ -268,6 +283,11 @@ def read_settings(_=Depends(_require_auth)):
         "gmail_app_password_configured": bool(cfg.get("gmail_app_password")),
         "gmail_app_password_masked": "configured" if cfg.get("gmail_app_password") else "",
         "period_start_day": int(cfg.get("period_start_day", 1)),
+        "timezone": cfg.get("timezone", "Asia/Jakarta"),
+        "date_format": cfg.get("date_format", "DD MMM YYYY"),
+        "default_kind": cfg.get("default_kind", "expense"),
+        "confirm_destructive": cfg.get("confirm_destructive", True),
+        "period_start_day": int(cfg.get("period_start_day", 1)),
         "sheets_auth": "service_account",
         "sheets_key_configured": (ROOT / "service_account.json").is_file(),
         "service_account_email": _service_account_email(),
@@ -282,6 +302,11 @@ def update_settings(body: SettingsBody, _=Depends(_require_auth)):
     cfg["gmail_user"] = body.gmail_user
     cfg["senders"] = body.senders
     cfg["spreadsheet_id"] = body.spreadsheet_id
+    cfg["period_start_day"] = body.period_start_day
+    cfg["timezone"] = body.timezone
+    cfg["date_format"] = body.date_format
+    cfg["default_kind"] = body.default_kind
+    cfg["confirm_destructive"] = body.confirm_destructive
     cfg["period_start_day"] = body.period_start_day
     if body.gmail_app_password:
         cfg["gmail_app_password"] = body.gmail_app_password.replace(" ", "")
@@ -927,6 +952,22 @@ def delete_transaction(tx_id: int, _=Depends(_require_auth)):
     return Response(status_code=204)
 
 
+def _period_bounds(period: str, start_day: int | None = None) -> tuple[str, str]:
+    year, month = map(int, period.split("-"))
+    if month < 1 or month > 12:
+        raise HTTPException(422, "Invalid month")
+    day = start_day if start_day is not None else int(_read_config().get("period_start_day", 1))
+    if day < 1 or day > 28:
+        raise HTTPException(422, "Period start day must be between 1 and 28")
+    start = date(year, month, day)
+    if day == 1:
+        end = date(year, month, calendar.monthrange(year, month)[1])
+    else:
+        start = date(year, month - 1, day) if month > 1 else date(year - 1, 12, day)
+        end = date(year, month, day).fromordinal(date(year, month, day).toordinal() - 1)
+    return start.isoformat(), end.isoformat()
+
+
 @app.get("/api/summary")
 def summary(
     month: str = Query(pattern=r"^\d{4}-\d{2}$"),
@@ -935,8 +976,7 @@ def summary(
     year, mon = map(int, month.split("-"))
     if mon < 1 or mon > 12:
         raise HTTPException(422, "Invalid month")
-    start = f"{year:04d}-{mon:02d}-01"
-    end = f"{year:04d}-{mon:02d}-{calendar.monthrange(year, mon)[1]:02d}"
+    start, end = _period_bounds(month)
     with connect() as db:
         totals = db.execute("""SELECT kind, COALESCE(SUM(amount),0) AS total, COUNT(*) AS count
             FROM transactions WHERE date BETWEEN ? AND ? GROUP BY kind""", (start, end)).fetchall()
@@ -974,8 +1014,9 @@ def frontend(path: str):
     # API paths never fall through to static content.
     if path.startswith("api/"):
         raise HTTPException(404)
-    target = WEB / "frontend" / "dist" / path
-    if target.is_file():
+    dist = (WEB / "frontend" / "dist").resolve()
+    target = (dist / unquote(path)).resolve()
+    if target.is_file() and target.is_relative_to(dist):
         return FileResponse(target)
     index = WEB / "frontend" / "dist" / "index.html"
     if index.is_file():

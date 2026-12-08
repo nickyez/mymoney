@@ -23,13 +23,14 @@ services:
     build: .
     image: nickyez/mymoney:latest
     restart: unless-stopped
-    command: python tracker_daemon.py
+    command: python /app/tracker_daemon.py
     volumes:
       - mymoney-data:/app/data
-      - ./service_account.json:/app/web/backend/service_account.json:ro
+      - ./service_account.json:/app/service_account.json:ro
     environment:
       - EXPENSE_DB=/app/data/transactions.db
       - MYMONEY_CONFIG=/app/data/config.json
+      - MYMONEY_SERVICE_ACCOUNT=/app/service_account.json
     depends_on:
       backend:
         condition: service_healthy
