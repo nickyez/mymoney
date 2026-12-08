@@ -15,6 +15,7 @@ import email
 import email.utils
 import urllib.parse
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import gspread
@@ -22,8 +23,8 @@ from google.oauth2.service_account import Credentials
 
 BASE = Path(__file__).resolve().parent
 CONFIG = Path(os.environ.get("MYMONEY_CONFIG", BASE / "config.json"))
-SA_KEY = BASE / "service_account.json"
-DB = BASE / "seen.db"
+SA_KEY = Path(os.environ.get("MYMONEY_SERVICE_ACCOUNT", BASE / "service_account.json"))
+DB = Path(os.environ.get("EXPENSE_DB", str(BASE / "web" / "transactions.db")))
 FAILED_LOG = BASE / "failed_emails.log"
 SHEET_TAB = "Expenses"
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -268,14 +269,11 @@ def db_mark(msg_id):
 
 def persist_local_transaction(*, date_str, kind, amount, description, category,
                               payment_method, source, message_id, email_link):
-    """Persist one parsed email locally before any optional spreadsheet export."""
-    import os
-    import sqlite3
-    from pathlib import Path
-    db_path = Path(os.environ.get("EXPENSE_DB", "/opt/expense-tracker/web/transactions.db"))
+    """Return inserted, duplicate, or failed after attempting the local write."""
+    db_path = Path(os.environ.get("EXPENSE_DB", str(BASE / "web" / "transactions.db")))
     if not db_path.exists():
-        log.error("Local transaction DB missing; refusing to mark email processed")
-        return False
+        log.error("Local transaction DB missing; leaving email unprocessed")
+        return "failed"
     try:
         with sqlite3.connect(db_path, timeout=15) as db:
             cur = db.execute("""INSERT OR IGNORE INTO transactions
@@ -284,10 +282,10 @@ def persist_local_transaction(*, date_str, kind, amount, description, category,
                 (date_str, kind, amount, description, category, payment_method,
                  source, message_id, email_link))
             db.commit()
-            return cur.rowcount == 1
-    except Exception:
+            return "inserted" if cur.rowcount == 1 else "duplicate"
+    except sqlite3.Error:
         log.exception("Local SQLite write failed; leaving email unprocessed")
-        return False
+        return "failed"
 
 
 # ── Core: write one row ────────────────────────────────────────────────────────
@@ -310,11 +308,11 @@ def process_one(imap_conn, mid, ws):
 
     try:
         date_hdr = msg.get("Date")
-        date = (email.utils.parsedate_to_datetime(date_hdr)
-                if date_hdr else datetime.now(timezone.utc))
-        date_str = date.astimezone().strftime("%Y-%m-%d")
-    except Exception:
-        date_str = datetime.now().strftime("%Y-%m-%d")
+        parsed = email.utils.parsedate_to_datetime(date_hdr) if date_hdr else datetime.now(timezone.utc)
+        timezone_name = load_cfg().get("timezone", "Asia/Jakarta")
+        date_str = parsed.astimezone(ZoneInfo(timezone_name)).strftime("%Y-%m-%d")
+    except (TypeError, ValueError, KeyError):
+        date_str = datetime.now(timezone.utc).astimezone(ZoneInfo("Asia/Jakarta")).strftime("%Y-%m-%d")
 
     if not result:
         with open(FAILED_LOG, "a") as f:
@@ -330,11 +328,13 @@ def process_one(imap_conn, mid, ws):
             + urllib.parse.quote("rfc822msgid:" + msg_id))
     kind = "income" if category == "income" else "expense"
     payment = "Livin' (Mandiri)" if source == "livin-mandiri" else source.title()
-    inserted = persist_local_transaction(
+    status = persist_local_transaction(
         date_str=date_str, kind=kind, amount=amount, description=merchant,
         category=category, payment_method=payment,
         source=source, message_id=msg_id, email_link=link)
-    if not inserted:
+    if status == "failed":
+        return False
+    if status == "duplicate":
         log.info("SKIP duplicate local transaction: %s", msg_id[:40])
     else:
         log.info("WROTE SQLite: %s %s Rp %.2f [%s]", date_str, merchant, amount, category)
