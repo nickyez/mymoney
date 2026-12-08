@@ -18,7 +18,7 @@ def main():
     assert 'mymoney-data:/app/data' in compose
     assert 'profiles: ["gmail"]' in compose
     assert './config.json:/app/config.json' not in compose
-    assert './service_account.json:/app/web/backend/service_account.json:ro' in compose
+    assert './service_account.json:/app/service_account.json:ro' in compose
     print('Clean-install Compose configuration checks passed')
     with tempfile.TemporaryDirectory() as tmp:
         db.DB_PATH = Path(tmp) / "transactions.db"
